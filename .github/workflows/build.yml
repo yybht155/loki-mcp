@@ -1,0 +1,54 @@
+name: Build Loki MCP
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      ARCH: ${{ matrix.arch }}
+      IMAGE: loki-mcp:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and verify native image
+        run: |
+          docker build --platform "linux/$ARCH" -t "$IMAGE" .
+          test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE")" = "$ARCH"
+
+      - name: Package image and server binary
+        shell: bash
+        run: |
+          container=$(docker create "$IMAGE")
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/app/loki-mcp-server" ./loki-mcp-server
+          test -x ./loki-mcp-server
+          tar -czf "loki-mcp-server-linux-$ARCH.tar.gz" loki-mcp-server
+          docker save "$IMAGE" | gzip > "loki-mcp-image-linux-$ARCH.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loki-mcp-linux-${{ matrix.arch }}
+          path: loki-mcp-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error

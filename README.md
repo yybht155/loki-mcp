@@ -33,6 +33,14 @@ docker build -t loki-mcp-server .
 docker run --rm -i -p 127.0.0.1:8080:8080 -e LOKI_URL loki-mcp-server
 ```
 
+## Build artifacts
+
+The [build workflow](https://github.com/yybht155/loki-mcp/actions/workflows/build.yml)
+runs on pushes and pull requests to `main`, on `v*` tags, and by manual dispatch.
+Download the artifact for Linux `amd64` (x86-64) or `arm64` and unzip it.
+Extract the server archive with `tar -xzf`, or import the image archive with
+`docker load -i`. The image is tagged `loki-mcp:<commit-sha>`.
+
 ## Configuration
 
 | Variable | Purpose |
