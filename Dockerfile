@@ -1,4 +1,4 @@
-FROM golang:1.27.5-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 
 WORKDIR /app
 
@@ -12,7 +12,8 @@ RUN go mod download
 COPY . .
 
 # Build the application
-RUN CGO_ENABLED=0 GOOS=linux go build -o loki-mcp-server ./cmd/server
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -o loki-mcp-server ./cmd/server
 
 # Use a smaller image for the final stage
 FROM alpine:latest

@@ -3,7 +3,6 @@ name: Build Loki MCP
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -76,39 +75,41 @@ jobs:
 
   publish:
     needs: [check, build]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'yybht155/loki-mcp'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       packages: write
-    concurrency: ghcr-${{ github.ref }}
+    concurrency: ghcr-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@v6
         with:
-          pattern: loki-mcp-linux-*
-          merge-multiple: true
+          persist-credentials: false
+      - name: Confirm this is the current main commit
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish verified images and multi-platform manifest
-        shell: bash
-        run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          tag=latest
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag="$GITHUB_REF_NAME"
-            [[ "$tag" =~ ^v[A-Za-z0-9_.-]{0,127}$ ]]
-          fi
-          for arch in amd64 arm64; do
-            docker load -i "loki-mcp-image-linux-$arch.tar.gz"
-            ref="$image:sha-$GITHUB_SHA-$arch"
-            docker tag "loki-mcp:$GITHUB_SHA" "$ref"
-            docker push "$ref"
-          done
-          docker buildx imagetools create -t "$image:sha-$GITHUB_SHA" -t "$image:$tag" \
-            "$image:sha-$GITHUB_SHA-amd64" "$image:sha-$GITHUB_SHA-arm64"
-          docker buildx imagetools inspect "$image:$tag" --raw | jq -e \
-            '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]'
+      - uses: docker/setup-buildx-action@v4
+      - name: Publish latest
+        id: image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/yybht155/loki-mcp:latest
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Verify latest and preview obsolete versions
+        run: bash .github/scripts/prune-ghcr.sh "${{ steps.image.outputs.digest }}"
+      - name: Remove obsolete versions
+        run: bash .github/scripts/prune-ghcr.sh "${{ steps.image.outputs.digest }}" --apply
