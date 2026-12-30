@@ -35,6 +35,11 @@ docker run --rm -i -p 127.0.0.1:8080:8080 -e LOKI_URL loki-mcp-server
 
 ## Build artifacts
 
+After checks pass, pushes to `main` publish `ghcr.io/yybht155/loki-mcp:latest`
+for Linux amd64 and arm64. Version tags such as `v1.0.0` publish the corresponding
+image tag without changing `latest`. To pin a build, use `sha-<full-commit-sha>`.
+Pull requests and manual runs never publish images.
+
 The [build workflow](https://github.com/yybht155/loki-mcp/actions/workflows/build.yml)
 runs on pushes and pull requests to `main`, on `v*` tags, and by manual dispatch.
 Download the artifact for Linux `amd64` (x86-64) or `arm64` and unzip it.

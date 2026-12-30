@@ -51,7 +51,9 @@ func TestMatrixQuery(t *testing.T) {
 		if u, p, ok := r.BasicAuth(); !ok || u != "reader" || p != "test" {
 			t.Error("missing basic auth")
 		}
-		w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"api"},"values":[[1705312245.25,"42"],[1705312246,"0"]]}]}}`))
+		if _, err := w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"api"},"values":[[1705312245.25,"42"],[1705312246,"0"]]}]}}`)); err != nil {
+			t.Errorf("write mock Loki response: %v", err)
+		}
 	}))
 	defer server.Close()
 	result, err := executeLokiQuery(t.Context(), server.URL, "reader", "test", "", "")
