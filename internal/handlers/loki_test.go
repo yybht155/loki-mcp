@@ -1,11 +1,86 @@
 package handlers
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
+
+func TestToolMetadataOmitsEnvironment(t *testing.T) {
+	for _, key := range []string{EnvLokiURL, EnvLokiUsername, EnvLokiPassword, EnvLokiToken, EnvLokiOrgID} {
+		t.Setenv(key, "private-marker-"+key)
+	}
+	for _, tool := range []any{NewLokiQueryTool(), NewLokiLabelNamesTool(), NewLokiLabelValuesTool()} {
+		data, err := json.Marshal(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "private-marker-") {
+			t.Error("tool exposes environment values")
+		}
+	}
+}
+
+func TestRejectCredentialForwarding(t *testing.T) {
+	t.Setenv(EnvLokiURL, "https://loki.example")
+	for _, key := range []string{EnvLokiPassword, EnvLokiToken} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(EnvLokiPassword, "")
+			t.Setenv(EnvLokiToken, "")
+			t.Setenv(key, "test")
+			var req mcp.CallToolRequest
+			req.Params.Arguments = map[string]any{"url": "http://127.0.0.1:1", "label": "job", "query": "{}"}
+			for _, handler := range []func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error){HandleLokiQuery, HandleLokiLabelNames, HandleLokiLabelValues} {
+				if _, err := handler(t.Context(), req); err == nil || !strings.Contains(err.Error(), "cannot override") {
+					t.Errorf("unexpected error: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestMatrixQuery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, ok := r.BasicAuth(); !ok || u != "reader" || p != "test" {
+			t.Error("missing basic auth")
+		}
+		w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"api"},"values":[[1705312245.25,"42"],[1705312246,"0"]]}]}}`))
+	}))
+	defer server.Close()
+	result, err := executeLokiQuery(t.Context(), server.URL, "reader", "test", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"raw", "text", "json"} {
+		out, err := formatLokiResults(result, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if format == "json" {
+			var data map[string]any
+			if err := json.Unmarshal([]byte(out), &data); err != nil {
+				t.Fatal(err)
+			}
+			b, _ := json.Marshal(data)
+			if !strings.Contains(string(b), `"metric":{"job":"api"},"values":[[1705312245.25,"42"],[1705312246,"0"]]`) {
+				t.Error(out)
+			}
+		} else {
+			for _, want := range []string{"2024-01-15T09:50:45.25Z", "job=api", "42", " 0\n"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("%s missing %s: %s", format, want, out)
+				}
+			}
+		}
+	}
+}
 
 // TestFormatLokiResults_TimestampParsing tests that timestamps from Loki are correctly parsed
 // This test specifically addresses the bug where timestamps were showing as year 2262
@@ -26,7 +101,7 @@ func TestFormatLokiResults_TimestampParsing(t *testing.T) {
 						"job":   "test-job",
 						"level": "info",
 					},
-					Values: [][]string{
+					Values: [][]any{
 						{timestampStr, "Test log message"},
 					},
 				},
@@ -35,7 +110,7 @@ func TestFormatLokiResults_TimestampParsing(t *testing.T) {
 	}
 
 	// Format the results
-	output, err := formatLokiResults(result)
+	output, err := formatLokiResults(result, "text")
 	if err != nil {
 		t.Fatalf("formatLokiResults failed: %v", err)
 	}
@@ -73,7 +148,7 @@ func TestFormatLokiResults_MultipleTimestamps(t *testing.T) {
 					Stream: map[string]string{
 						"job": "test-job",
 					},
-					Values: [][]string{
+					Values: [][]any{
 						{"1705312245000000000", "First log message"},  // 2024-01-15T10:30:45Z
 						{"1705312260000000000", "Second log message"}, // 2024-01-15T10:31:00Z
 						{"1705312275000000000", "Third log message"},  // 2024-01-15T10:31:15Z
@@ -83,7 +158,7 @@ func TestFormatLokiResults_MultipleTimestamps(t *testing.T) {
 		},
 	}
 
-	output, err := formatLokiResults(result)
+	output, err := formatLokiResults(result, "text")
 	if err != nil {
 		t.Fatalf("formatLokiResults failed: %v", err)
 	}
@@ -111,7 +186,7 @@ func TestFormatLokiResults_InvalidTimestamp(t *testing.T) {
 					Stream: map[string]string{
 						"job": "test-job",
 					},
-					Values: [][]string{
+					Values: [][]any{
 						{"invalid-timestamp", "Log with invalid timestamp"},
 					},
 				},
@@ -119,7 +194,7 @@ func TestFormatLokiResults_InvalidTimestamp(t *testing.T) {
 		},
 	}
 
-	output, err := formatLokiResults(result)
+	output, err := formatLokiResults(result, "text")
 	if err != nil {
 		t.Fatalf("formatLokiResults failed: %v", err)
 	}
@@ -145,7 +220,7 @@ func TestFormatLokiResults_EmptyResult(t *testing.T) {
 		},
 	}
 
-	output, err := formatLokiResults(result)
+	output, err := formatLokiResults(result, "text")
 	if err != nil {
 		t.Fatalf("formatLokiResults failed: %v", err)
 	}
@@ -172,7 +247,7 @@ func TestFormatLokiResults_RecentTimestamp(t *testing.T) {
 					Stream: map[string]string{
 						"job": "recent-test",
 					},
-					Values: [][]string{
+					Values: [][]any{
 						{timestampStr, "Recent log message"},
 					},
 				},
@@ -180,7 +255,7 @@ func TestFormatLokiResults_RecentTimestamp(t *testing.T) {
 		},
 	}
 
-	output, err := formatLokiResults(result)
+	output, err := formatLokiResults(result, "text")
 	if err != nil {
 		t.Fatalf("formatLokiResults failed: %v", err)
 	}
@@ -233,7 +308,7 @@ func TestFormatLokiResults_NoYear2262Bug(t *testing.T) {
 							Stream: map[string]string{
 								"job": "regression-test",
 							},
-							Values: [][]string{
+							Values: [][]any{
 								{tc.timestampNs, "Test log message"},
 							},
 						},
@@ -241,7 +316,7 @@ func TestFormatLokiResults_NoYear2262Bug(t *testing.T) {
 				},
 			}
 
-			output, err := formatLokiResults(result)
+			output, err := formatLokiResults(result, "text")
 			if err != nil {
 				t.Fatalf("formatLokiResults failed: %v", err)
 			}

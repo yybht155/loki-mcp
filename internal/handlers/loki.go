@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,10 +30,11 @@ type LokiData struct {
 	Result     []LokiEntry `json:"result"`
 }
 
-// LokiEntry represents a single log entry from Loki
+// LokiEntry represents a log stream or a metric series from query_range.
 type LokiEntry struct {
-	Stream map[string]string `json:"stream"`
-	Values [][]string        `json:"values"` // [timestamp, log line]
+	Stream map[string]string  `json:"stream,omitempty"`
+	Metric *map[string]string `json:"metric,omitempty"` // an empty label set is valid
+	Values [][]any            `json:"values"`           // streams: [ns string, line]; matrix: [seconds, value]
 }
 
 // SSEEvent represents an event to be sent via SSE
@@ -74,22 +77,23 @@ type LokiLabelValuesResult struct {
 	Error  string   `json:"error,omitempty"`
 }
 
+// Never forward server credentials to a caller-selected endpoint.
+func resolveLokiURL(args map[string]any) (string, error) {
+	base := os.Getenv(EnvLokiURL)
+	if base == "" {
+		base = DefaultLokiURL
+	}
+	if target, _ := args["url"].(string); target != "" && target != base {
+		if os.Getenv(EnvLokiPassword) != "" || os.Getenv(EnvLokiToken) != "" {
+			return "", fmt.Errorf("cannot override Loki URL when server credentials are configured")
+		}
+		return target, nil
+	}
+	return base, nil
+}
+
 // NewLokiQueryTool creates and returns a tool for querying Grafana Loki
 func NewLokiQueryTool() mcp.Tool {
-	// Get Loki URL from environment variable or use default
-	lokiURL := os.Getenv(EnvLokiURL)
-	if lokiURL == "" {
-		lokiURL = DefaultLokiURL
-	}
-
-	// Get Loki Org ID from environment variable if set
-	orgID := os.Getenv(EnvLokiOrgID)
-
-	// Get authentication parameters from environment variables if set
-	username := os.Getenv(EnvLokiUsername)
-	password := os.Getenv(EnvLokiPassword)
-	token := os.Getenv(EnvLokiToken)
-
 	return mcp.NewTool("loki_query",
 		mcp.WithDescription("Run a query against Grafana Loki"),
 		mcp.WithString("query",
@@ -97,17 +101,16 @@ func NewLokiQueryTool() mcp.Tool {
 			mcp.Description("LogQL query string"),
 		),
 		mcp.WithString("url",
-			mcp.Description(fmt.Sprintf("Loki server URL (default: %s from %s env var)", lokiURL, EnvLokiURL)),
-			mcp.DefaultString(lokiURL),
+			mcp.Description("Loki server URL (defaults to "+EnvLokiURL+")"),
 		),
 		mcp.WithString("username",
-			mcp.Description(fmt.Sprintf("Username for basic authentication (default: %s from %s env var)", username, EnvLokiUsername)),
+			mcp.Description("Username for basic authentication (defaults to "+EnvLokiUsername+")"),
 		),
 		mcp.WithString("password",
-			mcp.Description(fmt.Sprintf("Password for basic authentication (default: %s from %s env var)", password, EnvLokiPassword)),
+			mcp.Description("Password for basic authentication (defaults to "+EnvLokiPassword+")"),
 		),
 		mcp.WithString("token",
-			mcp.Description(fmt.Sprintf("Bearer token for authentication (default: %s from %s env var)", token, EnvLokiToken)),
+			mcp.Description("Bearer token for authentication (defaults to "+EnvLokiToken+")"),
 		),
 		mcp.WithString("start",
 			mcp.Description("Start time for the query (default: 1h ago)"),
@@ -119,7 +122,7 @@ func NewLokiQueryTool() mcp.Tool {
 			mcp.Description("Maximum number of entries to return (default: 100)"),
 		),
 		mcp.WithString("org",
-			mcp.Description(fmt.Sprintf("Organization ID for the query (default: %s from %s env var)", orgID, EnvLokiOrgID)),
+			mcp.Description("Organization ID for the query (defaults to "+EnvLokiOrgID+")"),
 		),
 		mcp.WithString("format",
 			mcp.Description("Output format: raw, json, or text (default: raw)"),
@@ -134,16 +137,9 @@ func HandleLokiQuery(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	args := request.GetArguments()
 	queryString := args["query"].(string)
 
-	// Get Loki URL from request arguments, if not present check environment
-	var lokiURL string
-	if urlArg, ok := args["url"].(string); ok && urlArg != "" {
-		lokiURL = urlArg
-	} else {
-		// Fallback to environment variable
-		lokiURL = os.Getenv(EnvLokiURL)
-		if lokiURL == "" {
-			lokiURL = DefaultLokiURL
-		}
+	lokiURL, err := resolveLokiURL(args)
+	if err != nil {
+		return nil, err
 	}
 
 	// Extract authentication parameters
@@ -367,7 +363,15 @@ func executeLokiQuery(ctx context.Context, queryURL string, username, password, 
 
 // formatLokiResults formats the Loki query results into a readable string
 func formatLokiResults(result *LokiResult, format string) (string, error) {
-	if len(result.Data.Result) == 0 {
+	if result.Data.ResultType == "matrix" {
+		switch format {
+		case "raw", "text":
+			if len(result.Data.Result) == 0 {
+				return "No metric samples found matching the query", nil
+			}
+			return formatMetricSeries(result.Data.Result)
+		}
+	} else if len(result.Data.Result) == 0 {
 		switch format {
 		case "json":
 			return "{\"message\": \"No logs found matching the query\"}", nil
@@ -402,14 +406,14 @@ func formatLokiResults(result *LokiResult, format string) (string, error) {
 			for _, val := range entry.Values {
 				if len(val) >= 2 {
 					// Parse timestamp and convert to readable format
-					ts, err := strconv.ParseFloat(val[0], 64)
+					ts, err := strconv.ParseInt(fmt.Sprint(val[0]), 10, 64)
 					var timestamp string
 					if err == nil {
 						// Convert to time - Loki returns timestamps in nanoseconds
-						t := time.Unix(0, int64(ts))
+						t := time.Unix(0, ts)
 						timestamp = t.Format(time.RFC3339)
 					} else {
-						timestamp = val[0]
+						timestamp = fmt.Sprint(val[0])
 					}
 
 					output += fmt.Sprintf("%s %s%s\n", timestamp, labels, val[1])
@@ -445,10 +449,10 @@ func formatLokiResults(result *LokiResult, format string) (string, error) {
 			for _, val := range entry.Values {
 				if len(val) >= 2 {
 					// Parse timestamp
-					ts, err := strconv.ParseFloat(val[0], 64)
+					ts, err := strconv.ParseInt(fmt.Sprint(val[0]), 10, 64)
 					if err == nil {
 						// Convert to time - Loki returns timestamps in nanoseconds already
-						timestamp := time.Unix(0, int64(ts))
+						timestamp := time.Unix(0, ts)
 						output += fmt.Sprintf("[%s] %s\n", timestamp.Format(time.RFC3339), val[1])
 					} else {
 						output += fmt.Sprintf("[%s] %s\n", val[0], val[1])
@@ -464,34 +468,47 @@ func formatLokiResults(result *LokiResult, format string) (string, error) {
 	}
 }
 
+func formatMetricSeries(entries []LokiEntry) (string, error) {
+	var out strings.Builder
+	for _, series := range entries {
+		var labels []string
+		if series.Metric != nil {
+			for k, v := range *series.Metric {
+				labels = append(labels, k+"="+v)
+			}
+			sort.Strings(labels)
+		}
+		labelSet := strings.Join(labels, ",")
+		for _, pair := range series.Values {
+			if len(pair) != 2 {
+				return "", fmt.Errorf("invalid metric sample")
+			}
+			seconds, ok := pair[0].(float64)
+			if !ok {
+				return "", fmt.Errorf("invalid metric timestamp")
+			}
+			ts := time.UnixMilli(int64(math.Round(seconds * 1000))).UTC()
+			fmt.Fprintf(&out, "%s {%s} %v\n", ts.Format(time.RFC3339Nano), labelSet, pair[1])
+		}
+	}
+	return out.String(), nil
+}
+
 // NewLokiLabelNamesTool creates and returns a tool for getting all label names from Grafana Loki
 func NewLokiLabelNamesTool() mcp.Tool {
-	// Get Loki URL from environment variable or use default
-	lokiURL := os.Getenv(EnvLokiURL)
-	if lokiURL == "" {
-		lokiURL = DefaultLokiURL
-	}
-
-	// Get authentication parameters from environment variables if set
-	username := os.Getenv(EnvLokiUsername)
-	password := os.Getenv(EnvLokiPassword)
-	token := os.Getenv(EnvLokiToken)
-	orgID := os.Getenv(EnvLokiOrgID)
-
 	return mcp.NewTool("loki_label_names",
 		mcp.WithDescription("Get all label names from Grafana Loki"),
 		mcp.WithString("url",
-			mcp.Description(fmt.Sprintf("Loki server URL (default: %s from %s env var)", lokiURL, EnvLokiURL)),
-			mcp.DefaultString(lokiURL),
+			mcp.Description("Loki server URL (defaults to "+EnvLokiURL+")"),
 		),
 		mcp.WithString("username",
-			mcp.Description(fmt.Sprintf("Username for basic authentication (default: %s from %s env var)", username, EnvLokiUsername)),
+			mcp.Description("Username for basic authentication (defaults to "+EnvLokiUsername+")"),
 		),
 		mcp.WithString("password",
-			mcp.Description(fmt.Sprintf("Password for basic authentication (default: %s from %s env var)", password, EnvLokiPassword)),
+			mcp.Description("Password for basic authentication (defaults to "+EnvLokiPassword+")"),
 		),
 		mcp.WithString("token",
-			mcp.Description(fmt.Sprintf("Bearer token for authentication (default: %s from %s env var)", token, EnvLokiToken)),
+			mcp.Description("Bearer token for authentication (defaults to "+EnvLokiToken+")"),
 		),
 		mcp.WithString("start",
 			mcp.Description("Start time for the query (default: 1h ago)"),
@@ -500,7 +517,7 @@ func NewLokiLabelNamesTool() mcp.Tool {
 			mcp.Description("End time for the query (default: now)"),
 		),
 		mcp.WithString("org",
-			mcp.Description(fmt.Sprintf("Organization ID for the query (default: %s from %s env var)", orgID, EnvLokiOrgID)),
+			mcp.Description("Organization ID for the query (defaults to "+EnvLokiOrgID+")"),
 		),
 		mcp.WithString("format",
 			mcp.Description("Output format: raw, json, or text (default: raw)"),
@@ -511,18 +528,6 @@ func NewLokiLabelNamesTool() mcp.Tool {
 
 // NewLokiLabelValuesTool creates and returns a tool for getting values for a specific label from Grafana Loki
 func NewLokiLabelValuesTool() mcp.Tool {
-	// Get Loki URL from environment variable or use default
-	lokiURL := os.Getenv(EnvLokiURL)
-	if lokiURL == "" {
-		lokiURL = DefaultLokiURL
-	}
-
-	// Get authentication parameters from environment variables if set
-	username := os.Getenv(EnvLokiUsername)
-	password := os.Getenv(EnvLokiPassword)
-	token := os.Getenv(EnvLokiToken)
-	orgID := os.Getenv(EnvLokiOrgID)
-
 	return mcp.NewTool("loki_label_values",
 		mcp.WithDescription("Get all values for a specific label from Grafana Loki"),
 		mcp.WithString("label",
@@ -530,17 +535,16 @@ func NewLokiLabelValuesTool() mcp.Tool {
 			mcp.Description("Label name to get values for"),
 		),
 		mcp.WithString("url",
-			mcp.Description(fmt.Sprintf("Loki server URL (default: %s from %s env var)", lokiURL, EnvLokiURL)),
-			mcp.DefaultString(lokiURL),
+			mcp.Description("Loki server URL (defaults to "+EnvLokiURL+")"),
 		),
 		mcp.WithString("username",
-			mcp.Description(fmt.Sprintf("Username for basic authentication (default: %s from %s env var)", username, EnvLokiUsername)),
+			mcp.Description("Username for basic authentication (defaults to "+EnvLokiUsername+")"),
 		),
 		mcp.WithString("password",
-			mcp.Description(fmt.Sprintf("Password for basic authentication (default: %s from %s env var)", password, EnvLokiPassword)),
+			mcp.Description("Password for basic authentication (defaults to "+EnvLokiPassword+")"),
 		),
 		mcp.WithString("token",
-			mcp.Description(fmt.Sprintf("Bearer token for authentication (default: %s from %s env var)", token, EnvLokiToken)),
+			mcp.Description("Bearer token for authentication (defaults to "+EnvLokiToken+")"),
 		),
 		mcp.WithString("start",
 			mcp.Description("Start time for the query (default: 1h ago)"),
@@ -549,7 +553,7 @@ func NewLokiLabelValuesTool() mcp.Tool {
 			mcp.Description("End time for the query (default: now)"),
 		),
 		mcp.WithString("org",
-			mcp.Description(fmt.Sprintf("Organization ID for the query (default: %s from %s env var)", orgID, EnvLokiOrgID)),
+			mcp.Description("Organization ID for the query (defaults to "+EnvLokiOrgID+")"),
 		),
 		mcp.WithString("format",
 			mcp.Description("Output format: raw, json, or text (default: raw)"),
@@ -563,16 +567,9 @@ func HandleLokiLabelNames(ctx context.Context, request mcp.CallToolRequest) (*mc
 	// Extract parameters
 	args := request.GetArguments()
 
-	// Get Loki URL from request arguments, if not present check environment
-	var lokiURL string
-	if urlArg, ok := args["url"].(string); ok && urlArg != "" {
-		lokiURL = urlArg
-	} else {
-		// Fallback to environment variable
-		lokiURL = os.Getenv(EnvLokiURL)
-		if lokiURL == "" {
-			lokiURL = DefaultLokiURL
-		}
+	lokiURL, err := resolveLokiURL(args)
+	if err != nil {
+		return nil, err
 	}
 
 	// Extract authentication parameters
@@ -652,16 +649,9 @@ func HandleLokiLabelValues(ctx context.Context, request mcp.CallToolRequest) (*m
 	args := request.GetArguments()
 	labelName := args["label"].(string)
 
-	// Get Loki URL from request arguments, if not present check environment
-	var lokiURL string
-	if urlArg, ok := args["url"].(string); ok && urlArg != "" {
-		lokiURL = urlArg
-	} else {
-		// Fallback to environment variable
-		lokiURL = os.Getenv(EnvLokiURL)
-		if lokiURL == "" {
-			lokiURL = DefaultLokiURL
-		}
+	lokiURL, err := resolveLokiURL(args)
+	if err != nil {
+		return nil, err
 	}
 
 	// Extract authentication parameters
