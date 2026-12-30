@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -16,6 +17,11 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
+
+func readLokiBody(body io.ReadCloser) ([]byte, error) {
+	data, err := io.ReadAll(body)
+	return data, errors.Join(err, body.Close())
+}
 
 // LokiResult represents the structure of Loki query results
 type LokiResult struct {
@@ -334,10 +340,7 @@ func executeLokiQuery(ctx context.Context, queryURL string, username, password, 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	// Read response
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLokiBody(resp.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -813,10 +816,7 @@ func executeLokiLabelsQuery(ctx context.Context, queryURL string, username, pass
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	// Read response
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLokiBody(resp.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -868,10 +868,7 @@ func executeLokiLabelValuesQuery(ctx context.Context, queryURL string, username,
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	// Read response
-	body, err := io.ReadAll(resp.Body)
+	body, err := readLokiBody(resp.Body)
 	if err != nil {
 		return nil, err
 	}
