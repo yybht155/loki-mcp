@@ -47,7 +47,7 @@ jobs:
           tar -czf "loki-mcp-server-linux-$ARCH.tar.gz" loki-mcp-server
           docker save "$IMAGE" | gzip > "loki-mcp-image-linux-$ARCH.tar.gz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: loki-mcp-linux-${{ matrix.arch }}
           path: loki-mcp-*-linux-${{ matrix.arch }}.tar.gz
