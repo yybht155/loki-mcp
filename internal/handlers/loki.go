@@ -208,7 +208,7 @@ func HandleLokiQuery(ctx context.Context, request mcp.CallToolRequest) (*mcp.Cal
 	}
 
 	// Build query URL
-	queryURL, err := buildLokiQueryURL(lokiURL, queryString, start, end, limit)
+	queryURL, err := buildLokiQueryURL(lokiURL, eventQuery(queryString), start, end, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build query URL: %v", err)
 	}
@@ -707,14 +707,16 @@ func HandleLokiLabelValues(ctx context.Context, request mcp.CallToolRequest) (*m
 		format = formatArg
 	}
 
-	// Build label values URL
-	labelValuesURL, err := buildLokiLabelValuesURL(lokiURL, labelName, start, end)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build label values URL: %v", err)
+	var result *LokiLabelValuesResult
+	if eventCompatEnabled() && labelName == "namespace" {
+		result, err = eventNamespaces(ctx, lokiURL, start, end, username, password, token, orgID)
+	} else {
+		labelValuesURL, buildErr := buildLokiLabelValuesURL(lokiURL, labelName, start, end)
+		if buildErr != nil {
+			return nil, fmt.Errorf("failed to build label values URL: %v", buildErr)
+		}
+		result, err = executeLokiLabelValuesQuery(ctx, labelValuesURL, username, password, token, orgID)
 	}
-
-	// Execute label values request
-	result, err := executeLokiLabelValuesQuery(ctx, labelValuesURL, username, password, token, orgID)
 	if err != nil {
 		return nil, fmt.Errorf("label values query execution failed: %v", err)
 	}

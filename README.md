@@ -55,6 +55,14 @@ Extract the server archive with `tar -xzf`, or import the image archive with
 | `LOKI_USERNAME`, `LOKI_PASSWORD` | HTTP Basic authentication |
 | `LOKI_TOKEN` | Bearer token; takes precedence over Basic authentication |
 | `PORT` | HTTP port (default: `8080`) |
+| `LOKI_EVENT_NAMESPACE_COMPAT` | Set to `true` only for dedicated Kubernetes event-exporter instances (default: off). |
+
+In compatibility mode, namespace selectors without an explicit source target
+`source="event-exporter"`. Selectors for this source or container extract
+`involvedObject.namespace` from JSON before filtering and aggregation. Events
+without a namespace use an empty value; invalid JSON is excluded. Namespace
+discovery uses an instant aggregation over the requested time range, not the
+label index. This increases query work and does not change stored logs.
 
 Inject secrets at runtime. When `LOKI_PASSWORD` or `LOKI_TOKEN` is set, tools
 reject a different `url`. Callers can override the default tenant with `org`;
