@@ -17,6 +17,13 @@ const (
 	version = "0.1.0"
 )
 
+// Probe the HTTP listener without querying Loki or opening an MCP session.
+func registerHealthCheck(mux *http.ServeMux) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
 func main() {
 	// Create a new MCP server
 	s := server.NewMCPServer(
@@ -55,6 +62,7 @@ func main() {
 
 	// Create a multiplexer to handle both protocols on the same port
 	mux := http.NewServeMux()
+	registerHealthCheck(mux)
 
 	// Register SSE endpoints (legacy support)
 	mux.Handle("/sse", sseServer) // SSE event stream

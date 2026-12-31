@@ -17,6 +17,7 @@ The server starts **stdio and HTTP together**. For stdio, configure your MCP cli
 to launch the binary by absolute path. For HTTP, connect to:
 
 - Streamable HTTP: `http://localhost:8080/stream`
+- Health check: `GET /healthz` returns 200 when the HTTP listener is up. It does not test Loki connectivity or credentials.
 - Legacy SSE: `http://localhost:8080/sse` (messages go to `/mcp`)
 
 The HTTP listener binds to all interfaces and does not authenticate MCP clients.
